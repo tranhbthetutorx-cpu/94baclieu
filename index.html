@@ -1,0 +1,291 @@
+/******************** CONFIG ********************/
+const CONFIG = {
+  CENTER: { lat: 10.76, lng: 106.66 },
+  MEMORY_SHEET: "AI_MEMORY_V400",
+  STREET_DB_SHEET: "AI_STREET_DB_V400",
+  CACHE: {},
+  SLEEP: 80
+};
+
+/******************** MAIN ********************/
+function RUN_V400_ULTRA() {
+  const sheet = SpreadsheetApp.getActiveSheet();
+  const geo = Maps.newGeocoder().setLanguage('vi').setRegion('vn');
+
+  const data = sheet.getDataRange().getValues(); // 🔥 load 1 lần
+  initDB();
+
+  let memory = loadMemory();
+  let streetDB = loadStreetDB();
+
+  let lastGood = null;
+  let output = [];
+
+  for (let i = 1; i < data.length; i++) {
+    let raw = data[i][0];
+    let lat = data[i][1];
+
+    if (!raw || (lat && !isNaN(lat))) {
+      output.push([data[i][1], data[i][2]]);
+      continue;
+    }
+
+    let fixed = smartFix(raw);
+
+    // ===== CACHE =====
+    if (CONFIG.CACHE[fixed]) {
+      let r = CONFIG.CACHE[fixed];
+      output.push([r.lat, r.lng]);
+      continue;
+    }
+
+    // ===== MEMORY =====
+    let mem = memory[fixed];
+    if (mem) {
+      output.push([mem.lat, mem.lng]);
+      CONFIG.CACHE[fixed] = mem;
+      lastGood = mem;
+      continue;
+    }
+
+    // ===== GEO =====
+    let result = geoFast(fixed, geo);
+
+    // ===== STREET AI =====
+    if (!result) {
+      result = predictStreetFast(fixed, streetDB);
+    }
+
+    // ===== OFFSET =====
+    if (!result) {
+      result = tryOffsetFast(fixed, geo);
+    }
+
+    // ===== INTERPOLATE =====
+    if (!result && lastGood) {
+      result = interpolateFast(fixed, lastGood);
+    }
+
+    // ===== FALLBACK =====
+    if (!result) {
+      result = fallbackFast(fixed, geo);
+    }
+
+    if (result) {
+      output.push([result.lat, result.lng]);
+
+      memory[fixed] = result;
+      streetDB = learnStreetFast(fixed, result, streetDB);
+      CONFIG.CACHE[fixed] = result;
+
+      lastGood = result;
+    } else {
+      output.push(["ERROR", "ERROR"]);
+    }
+
+    Utilities.sleep(CONFIG.SLEEP);
+  }
+
+  // 🔥 write 1 lần
+  sheet.getRange(2, 2, output.length, 2).setValues(output);
+
+  saveMemoryBulk(memory);
+  saveStreetBulk(streetDB);
+}
+
+/******************** GEO FAST ********************/
+function geoFast(addr, geo) {
+  try {
+    let res = geo.geocode(addr);
+    if (res.status !== "OK") return null;
+
+    let loc = res.results[0].geometry.location;
+
+    return { lat: loc.lat, lng: loc.lng };
+  } catch (e) {
+    return null;
+  }
+}
+
+/******************** SMART FIX ********************/
+function smartFix(addr) {
+  addr = normalizeVN(addr);
+
+  addr = addr
+    .replace(/tphcm|hcm|sg/gi, "Ho Chi Minh City")
+    .replace(/q\s?(\d+)/gi, "Quan $1")
+    .replace(/p\s?(\d+)/gi, "Phuong $1");
+
+  // 🔥 auto add city nếu thiếu
+  if (!addr.includes("Ho Chi Minh")) {
+    addr += ", Ho Chi Minh City";
+  }
+
+  return addr.trim();
+}
+
+/******************** STREET AI FAST ********************/
+function loadStreetDB() {
+  let s = SpreadsheetApp.getActive().getSheetByName(CONFIG.STREET_DB_SHEET);
+  if (!s) return {};
+
+  let data = s.getDataRange().getValues();
+  let db = {};
+
+  for (let i = 1; i < data.length; i++) {
+    let street = data[i][0];
+    if (!db[street]) db[street] = [];
+
+    db[street].push({
+      num: parseInt(data[i][1]),
+      lat: data[i][2],
+      lng: data[i][3]
+    });
+  }
+
+  return db;
+}
+
+function predictStreetFast(addr, db) {
+  let street = extractStreet(addr);
+  let num = extractNumber(addr);
+
+  if (!db[street] || !num) return null;
+
+  let points = db[street].sort((a,b)=>a.num-b.num);
+
+  for (let i = 0; i < points.length - 1; i++) {
+    let p1 = points[i];
+    let p2 = points[i+1];
+
+    if (num >= p1.num && num <= p2.num) {
+      let r = (num - p1.num) / (p2.num - p1.num);
+      return {
+        lat: p1.lat + r*(p2.lat - p1.lat),
+        lng: p1.lng + r*(p2.lng - p1.lng)
+      };
+    }
+  }
+
+  return null;
+}
+
+function learnStreetFast(addr, res, db) {
+  let street = extractStreet(addr);
+  let num = extractNumber(addr);
+
+  if (!street || !num) return db;
+
+  if (!db[street]) db[street] = [];
+
+  db[street].push({
+    num: parseInt(num),
+    lat: res.lat,
+    lng: res.lng
+  });
+
+  return db;
+}
+
+/******************** OFFSET FAST ********************/
+function tryOffsetFast(addr, geo) {
+  let num = extractNumber(addr);
+  if (!num) return null;
+
+  num = parseInt(num);
+
+  for (let i = 2; i <= 10; i += 2) {
+    let test = addr.replace(num, num + i);
+    let r = geoFast(test, geo);
+    if (r) return r;
+  }
+
+  return null;
+}
+
+/******************** INTERPOLATE FAST ********************/
+function interpolateFast(addr, last) {
+  let n = extractNumber(addr);
+  if (!n) return null;
+
+  let shift = (parseInt(n) % 10) * 0.00003;
+
+  return {
+    lat: last.lat + shift,
+    lng: last.lng + shift
+  };
+}
+
+/******************** FALLBACK ********************/
+function fallbackFast(addr, geo) {
+  let street = extractStreet(addr);
+  return geoFast(street + ", Ho Chi Minh City", geo);
+}
+
+/******************** MEMORY FAST ********************/
+function loadMemory() {
+  let s = SpreadsheetApp.getActive().getSheetByName(CONFIG.MEMORY_SHEET);
+  if (!s) return {};
+
+  let data = s.getDataRange().getValues();
+  let map = {};
+
+  for (let i = 1; i < data.length; i++) {
+    map[data[i][0]] = { lat: data[i][1], lng: data[i][2] };
+  }
+
+  return map;
+}
+
+function saveMemoryBulk(mem) {
+  let s = SpreadsheetApp.getActive().getSheetByName(CONFIG.MEMORY_SHEET);
+  s.clear().appendRow(["addr","lat","lng"]);
+
+  let rows = Object.keys(mem).map(k => [k, mem[k].lat, mem[k].lng]);
+  if (rows.length) s.getRange(2,1,rows.length,3).setValues(rows);
+}
+
+function saveStreetBulk(db) {
+  let s = SpreadsheetApp.getActive().getSheetByName(CONFIG.STREET_DB_SHEET);
+  s.clear().appendRow(["street","num","lat","lng"]);
+
+  let rows = [];
+
+  for (let street in db) {
+    db[street].forEach(p=>{
+      rows.push([street,p.num,p.lat,p.lng]);
+    });
+  }
+
+  if (rows.length) s.getRange(2,1,rows.length,4).setValues(rows);
+}
+
+/******************** INIT ********************/
+function initDB() {
+  let ss = SpreadsheetApp.getActive();
+
+  if (!ss.getSheetByName(CONFIG.MEMORY_SHEET)) {
+    ss.insertSheet(CONFIG.MEMORY_SHEET);
+  }
+
+  if (!ss.getSheetByName(CONFIG.STREET_DB_SHEET)) {
+    ss.insertSheet(CONFIG.STREET_DB_SHEET);
+  }
+}
+
+/******************** UTIL ********************/
+function normalizeVN(str) {
+  return str.toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d");
+}
+
+function extractStreet(addr) {
+  return normalizeVN(addr.split(",")[0]);
+}
+
+function extractNumber(addr) {
+  let m = addr.match(/\d+/);
+  return m ? parseInt(m[0]) : null;
+}
